@@ -13,6 +13,9 @@ function makeVault(files: Record<string, string> = {}): jest.Mocked<VaultAdapter
     writeFile: jest.fn(async (path, data) => { store[path] = new Uint8Array(data); }),
     deleteFile: jest.fn(async (path) => { delete store[path]; }),
     listAll: jest.fn(async () => Object.keys(store)),
+    exists: jest.fn(async (path) => path in store),
+    mtime: jest.fn(async (_path: string) => null as number | null),
+    pruneEmptyParents: jest.fn(async (_path: string) => {}),
   };
 }
 
@@ -424,4 +427,234 @@ test('pull: conflict files from server are not written to vault', async () => {
   expect(vault.writeFile).not.toHaveBeenCalledWith(
     expect.stringContaining('.conflict.'), expect.anything(),
   );
+});
+
+
+// --- deletion reliability -------------------------------------------------
+
+describe('pull: echo suppression', () => {
+  test('applying a server deletion does not send DELETE back', async () => {
+    const vault = makeVault({ 'old.md': 'content' });
+    // Real Obsidian fires the vault 'delete' event while deleteFile runs; the
+    // plugin's listener calls pushDelete then. Simulate that.
+    const state = await createState(makeStorage({ files: { 'old.md': 'hash' }, lastSyncTimestamp: 0 }));
+    const client = makeClient({
+      getChanges: jest.fn(async () => [{ path: 'old.md', hash: '', ts: 300, action: 'deleted' as const }]),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+    vault.deleteFile.mockImplementation(async () => { await engine.pushDelete('old.md'); });
+
+    await engine.pull();
+
+    expect(vault.deleteFile).toHaveBeenCalledWith('old.md');
+    expect(client.deleteFile).not.toHaveBeenCalled();
+  });
+
+  test('prunes empty parent folders after applying a server deletion', async () => {
+    const vault = makeVault({ 'a/b/old.md': 'content' });
+    const state = await createState(makeStorage({ files: { 'a/b/old.md': 'hash' }, lastSyncTimestamp: 0 }));
+    const client = makeClient({
+      getChanges: jest.fn(async () => [{ path: 'a/b/old.md', hash: '', ts: 300, action: 'deleted' as const }]),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.pull();
+
+    expect(vault.pruneEmptyParents).toHaveBeenCalledWith('a/b/old.md');
+  });
+});
+
+describe('pushDelete', () => {
+  test('sends DELETE with the tracked base hash for a tracked path', async () => {
+    const vault = makeVault({});
+    const state = await createState(makeStorage({ files: { 'a.md': 'h1' } }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.pushDelete('a.md');
+
+    expect(client.deleteFile).toHaveBeenCalledWith('a.md', 'h1');
+    expect(state.files['a.md']).toBeUndefined();
+  });
+
+  test('sends nothing for a path the server was never told about', async () => {
+    const vault = makeVault({});
+    const state = await createState(makeStorage({ files: {} }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.pushDelete('never-synced.md');
+
+    expect(client.deleteFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('reconcileDeletions', () => {
+  function tracked(...paths: string[]): Record<string, string> {
+    return Object.fromEntries(paths.map((p) => [p, `hash-${p}`]));
+  }
+
+  test('sends DELETE for tracked paths that are gone from disk', async () => {
+    const vault = makeVault({ 'keep.md': 'x' });
+    const state = await createState(makeStorage({ files: tracked('keep.md', 'gone.md', 'keep2.md', 'keep3.md', 'keep4.md', 'keep5.md', 'keep6.md', 'keep7.md', 'keep8.md', 'keep9.md') }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.reconcileDeletions();
+
+    // keep.md is on disk, so it must not be touched.
+    expect(client.deleteFile).toHaveBeenCalledWith('gone.md', 'hash-gone.md');
+    expect(client.deleteFile).not.toHaveBeenCalledWith('keep.md', expect.anything());
+    expect(state.files['gone.md']).toBeUndefined();
+  });
+
+  test('does nothing when the vault listing is empty (vault not ready)', async () => {
+    const vault = makeVault({});
+    const state = await createState(makeStorage({ files: tracked('a.md', 'b.md') }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.reconcileDeletions();
+
+    expect(client.deleteFile).not.toHaveBeenCalled();
+    expect(Object.keys(state.files)).toHaveLength(2);
+  });
+
+  test('trusts adapter.exists over the listing: a file that exists is not deleted', async () => {
+    const vault = makeVault({ 'other.md': 'x' });
+    // The listing misses a.md (e.g. stale cache / excluded) but it is on disk.
+    vault.exists.mockImplementation(async (p) => p === 'a.md' || p === 'other.md');
+    const state = await createState(makeStorage({ files: tracked('a.md', 'other.md') }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.reconcileDeletions();
+
+    expect(client.deleteFile).not.toHaveBeenCalled();
+    expect(state.files['a.md']).toBeDefined();
+  });
+
+  test('skips excluded paths', async () => {
+    const vault = makeVault({ 'other.md': 'x' });
+    const state = await createState(makeStorage({ files: tracked('other.md', 'private/secret.md') }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.reconcileDeletions((p) => p.startsWith('private/'));
+
+    expect(client.deleteFile).not.toHaveBeenCalled();
+    expect(state.files['private/secret.md']).toBeDefined();
+  });
+
+  test('keeps the state entry when the server refuses (409: changed elsewhere)', async () => {
+    const vault = makeVault({ 'other.md': 'x' });
+    const state = await createState(makeStorage({ files: tracked('other.md', 'gone.md') }));
+    const client = makeClient({
+      deleteFile: jest.fn(async () => { throw new Error('deleteFile failed: 409'); }),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await expect(engine.reconcileDeletions()).resolves.toBeUndefined();
+
+    expect(state.files['gone.md']).toBe('hash-gone.md');
+  });
+
+  test('asks before a mass deletion and sends nothing when declined', async () => {
+    const files: Record<string, string> = {};
+    const onDisk: Record<string, string> = { 'a0.md': 'x' };
+    for (let i = 0; i < 10; i++) files[`a${i}.md`] = `h${i}`;
+    const vault = makeVault(onDisk);
+    const state = await createState(makeStorage({ files }));
+    const client = makeClient();
+    const onMassChange = jest.fn(async () => false);
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian', onMassChange);
+
+    await engine.reconcileDeletions();
+
+    expect(onMassChange).toHaveBeenCalledWith(9, 10);
+    expect(client.deleteFile).not.toHaveBeenCalled();
+    expect(Object.keys(state.files)).toHaveLength(10);
+  });
+
+  test('applies a mass deletion once the user confirms', async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 10; i++) files[`a${i}.md`] = `h${i}`;
+    const vault = makeVault({ 'a0.md': 'x' });
+    const state = await createState(makeStorage({ files }));
+    const client = makeClient();
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian', jest.fn(async () => true));
+
+    await engine.reconcileDeletions();
+
+    expect(client.deleteFile).toHaveBeenCalledTimes(9);
+  });
+
+  test('a small deletion does not prompt', async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) files[`a${i}.md`] = `h${i}`;
+    const onDisk: Record<string, string> = {};
+    for (let i = 0; i < 19; i++) onDisk[`a${i}.md`] = 'x';
+    const vault = makeVault(onDisk);
+    const state = await createState(makeStorage({ files }));
+    const client = makeClient();
+    const onMassChange = jest.fn(async () => true);
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian', onMassChange);
+
+    await engine.reconcileDeletions();
+
+    expect(onMassChange).not.toHaveBeenCalled();
+    expect(client.deleteFile).toHaveBeenCalledWith('a19.md', 'h19');
+  });
+});
+
+describe('initialSync: does not resurrect server-side deletions', () => {
+  const DELETED_AT = 1000; // server ts, seconds
+
+  function serverWithDeleted(path: string) {
+    return makeClient({
+      getChanges: jest.fn(async () => [
+        { path, hash: 'h', ts: DELETED_AT - 100, action: 'modified' as const },
+        { path, hash: '', ts: DELETED_AT, action: 'deleted' as const },
+      ]),
+    });
+  }
+
+  test('skips an old local copy of a deleted file and reports it', async () => {
+    const vault = makeVault({ 'stale.md': 'old copy', 'fresh.md': 'new' });
+    vault.mtime.mockImplementation(async (p) => (p === 'stale.md' ? (DELETED_AT - 50) * 1000 : null));
+    const state = await createState(makeStorage({}));
+    const client = serverWithDeleted('stale.md');
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    const result = await engine.initialSync();
+
+    expect(client.putFile).not.toHaveBeenCalledWith('stale.md', expect.anything(), expect.anything());
+    expect(client.putFile).toHaveBeenCalledWith('fresh.md', expect.anything(), '');
+    expect(result.skippedDeleted).toEqual(['stale.md']);
+  });
+
+  test('uploads a local file that was edited after the server deleted it', async () => {
+    const vault = makeVault({ 'back.md': 'recreated' });
+    vault.mtime.mockImplementation(async () => (DELETED_AT + 50) * 1000);
+    const state = await createState(makeStorage({}));
+    const client = serverWithDeleted('back.md');
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    const result = await engine.initialSync();
+
+    expect(client.putFile).toHaveBeenCalledWith('back.md', expect.anything(), '');
+    expect(result.skippedDeleted).toEqual([]);
+  });
+
+  test('uploads when the modification time is unknown', async () => {
+    const vault = makeVault({ 'x.md': 'c' });
+    const state = await createState(makeStorage({}));
+    const client = serverWithDeleted('x.md');
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    const result = await engine.initialSync();
+
+    expect(client.putFile).toHaveBeenCalledWith('x.md', expect.anything(), '');
+    expect(result.skippedDeleted).toEqual([]);
+  });
 });

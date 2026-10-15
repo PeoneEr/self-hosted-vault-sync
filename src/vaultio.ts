@@ -52,3 +52,35 @@ export async function writeFileResilient(
   await ensureFolder(vault, dir);
   await vault.adapter.writeBinary(path, data);
 }
+
+// What pruneEmptyParents needs beyond writing: list a folder's direct
+// children and remove a folder. Obsidian's DataAdapter provides both.
+export interface VaultAdapterFs extends VaultAdapterIO {
+  list(path: string): Promise<{ files: string[]; folders: string[] }>;
+  rmdir(path: string, recursive: boolean): Promise<void>;
+}
+
+export interface PruneVault {
+  adapter: VaultAdapterFs;
+}
+
+// After a file was deleted because of a change from the server, remove the
+// folders it leaves empty — the server only knows files, so without this the
+// other devices keep a ghost of every folder that was deleted elsewhere.
+// Walks up from the file's folder and stops at the first folder that holds
+// anything (adapter.list sees hidden and non-synced files too, so a folder
+// with e.g. a .DS_Store stays). The vault root and the config folder are never
+// touched.
+export async function pruneEmptyParents(vault: PruneVault, path: string, configDir: string): Promise<void> {
+  const parts = path.split('/').slice(0, -1);
+  while (parts.length > 0) {
+    const dir = parts.join('/');
+    if (dir === configDir || dir.startsWith(`${configDir}/`)) return;
+    if (await vault.adapter.exists(dir)) {
+      const { files, folders } = await vault.adapter.list(dir);
+      if (files.length > 0 || folders.length > 0) return;
+      await vault.adapter.rmdir(dir, false);
+    }
+    parts.pop();
+  }
+}

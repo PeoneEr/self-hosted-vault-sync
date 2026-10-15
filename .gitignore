@@ -2,3 +2,5 @@ node_modules/
 dist/
 main.js
 *.js.map
+.superpowers/
+docs/superpowers/

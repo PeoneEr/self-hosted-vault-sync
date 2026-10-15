@@ -63,3 +63,75 @@ test('ensureFolder: rethrows non-"already exists" errors', async () => {
   (vault.adapter.mkdir as jest.Mock).mockRejectedValueOnce(new Error('EACCES: permission denied'));
   await expect(ensureFolder(vault, 'locked')).rejects.toThrow('EACCES');
 });
+
+import { pruneEmptyParents, PruneVault } from '../vaultio';
+
+// Fake disk: a set of folders and a set of files; list() returns direct children.
+function makeFsVault(folders: string[], files: string[]): PruneVault & { _folders: Set<string> } {
+  const dirs = new Set(folders);
+  const fls = new Set(files);
+  const children = (dir: string) => {
+    const prefix = dir ? `${dir}/` : '';
+    const direct = (p: string) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/');
+    return { files: [...fls].filter(direct), folders: [...dirs].filter(direct) };
+  };
+  return {
+    _folders: dirs,
+    adapter: {
+      exists: jest.fn(async (p: string) => dirs.has(p) || fls.has(p)),
+      mkdir: jest.fn(async () => {}),
+      writeBinary: jest.fn(async () => {}),
+      list: jest.fn(async (p: string) => children(p)),
+      rmdir: jest.fn(async (p: string) => {
+        const c = children(p);
+        if (c.files.length || c.folders.length) throw new Error('Directory not empty');
+        dirs.delete(p);
+      }),
+    },
+  };
+}
+
+describe('pruneEmptyParents', () => {
+  test('removes empty parents upward and stops at the first non-empty one', async () => {
+    const vault = makeFsVault(['A', 'A/B'], ['A/keep.md']);
+    await pruneEmptyParents(vault, 'A/B/old.md', '.obsidian');
+    expect(vault._folders.has('A/B')).toBe(false);
+    expect(vault._folders.has('A')).toBe(true);
+  });
+
+  test('removes the whole chain when everything above is empty', async () => {
+    const vault = makeFsVault(['A', 'A/B', 'A/B/C'], []);
+    await pruneEmptyParents(vault, 'A/B/C/old.md', '.obsidian');
+    expect([...vault._folders]).toEqual([]);
+  });
+
+  test('keeps a folder that still holds a non-synced file', async () => {
+    const vault = makeFsVault(['A'], ['A/.DS_Store']);
+    await pruneEmptyParents(vault, 'A/old.md', '.obsidian');
+    expect(vault._folders.has('A')).toBe(true);
+  });
+
+  test('keeps a folder that still has a subfolder', async () => {
+    const vault = makeFsVault(['A', 'A/sub'], []);
+    await pruneEmptyParents(vault, 'A/old.md', '.obsidian');
+    expect(vault._folders.has('A')).toBe(true);
+  });
+
+  test('does nothing for a file in the vault root', async () => {
+    const vault = makeFsVault([], []);
+    await pruneEmptyParents(vault, 'old.md', '.obsidian');
+    expect(vault.adapter.rmdir).not.toHaveBeenCalled();
+  });
+
+  test('never touches the config folder', async () => {
+    const vault = makeFsVault(['.obsidian', '.obsidian/plugins'], []);
+    await pruneEmptyParents(vault, '.obsidian/plugins/x.md', '.obsidian');
+    expect(vault.adapter.rmdir).not.toHaveBeenCalled();
+  });
+
+  test('tolerates a parent that is already gone', async () => {
+    const vault = makeFsVault(['A'], []);
+    await expect(pruneEmptyParents(vault, 'A/B/old.md', '.obsidian')).resolves.toBeUndefined();
+    expect(vault._folders.has('A')).toBe(false);
+  });
+});

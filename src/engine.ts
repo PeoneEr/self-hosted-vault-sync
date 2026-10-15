@@ -22,7 +22,25 @@ export interface VaultAdapter {
   writeFile(path: string, data: ArrayBuffer): Promise<void>;
   deleteFile(path: string): Promise<void>;
   listAll(): Promise<string[]>;
+  // Whether the path is on disk right now. Asked per path (not derived from
+  // listAll) so a stale or partial Obsidian cache can't make a file look gone.
+  exists(path: string): Promise<boolean>;
+  // Modification time in ms since epoch, or null if it can't be determined.
+  mtime(path: string): Promise<number | null>;
+  // Removes now-empty parent folders of a deleted file, upwards. Never removes
+  // a folder that still holds anything.
+  pruneEmptyParents(path: string): Promise<void>;
 }
+
+export interface InitialSyncResult {
+  // Local files NOT uploaded because the server had deleted them and the local
+  // copy is not newer than that deletion (a stale copy, not a new file).
+  skippedDeleted: string[];
+}
+
+// Give up on a reconcileDeletions pass after this many failed DELETEs — most
+// likely we're offline, and every further request would fail the same way.
+const RECONCILE_MAX_FAILURES = 5;
 
 // Circuit breaker for pull(): if a single batch would touch this fraction of
 // already-known files (or more)...
@@ -83,8 +101,13 @@ export class SyncEngine {
       // never tells you which file broke.
       try {
         if (change.action === 'deleted') {
-          await this.vault.deleteFile(change.path).catch(() => {});
+          // Forget the hash BEFORE touching the disk: deleting the file makes
+          // Obsidian fire a 'delete' event, whose handler calls pushDelete.
+          // With the path already untracked that is a no-op instead of an echo
+          // DELETE sent back to the server we just heard the deletion from.
           await this.state.removeFileHash(change.path);
+          await this.vault.deleteFile(change.path).catch(() => {});
+          await this.vault.pruneEmptyParents(change.path).catch(() => {});
         } else {
           const data = await this.client.getFile(change.path);
           
@@ -146,19 +169,76 @@ export class SyncEngine {
   }
 
   async pushDelete(path: string): Promise<void> {
-    const baseHash = this.state.files[path] ?? '';
+    // Not tracked = the server was never told about this file, or we just
+    // applied its deletion ourselves (see pull). Either way there is nothing
+    // to send; sending would only produce a pointless 404/409.
+    if (!(path in this.state.files)) return;
+    const baseHash = this.state.files[path];
     await this.client.deleteFile(path, baseHash);
     await this.state.removeFileHash(path);
   }
 
-  async initialSync(): Promise<void> {
+  // Deletions made while the plugin wasn't listening (Obsidian closed, plugin
+  // off) never fire a 'delete' event, so nothing would ever tell the server.
+  // Compare what we last synced (state.files) with what is on disk and send the
+  // missing ones as deletions. Run once at startup, after the first pull and
+  // before the vault listeners are attached.
+  async reconcileDeletions(isExcluded: (path: string) => boolean = () => false): Promise<void> {
+    const tracked = Object.keys(this.state.files);
+    if (tracked.length === 0) return;
+
+    // An empty listing with tracked files means the vault isn't loaded yet,
+    // not that the user deleted everything. Don't act on it.
+    const local = new Set(await this.vault.listAll());
+    if (local.size === 0) return;
+
+    const missing: string[] = [];
+    for (const path of tracked) {
+      if (local.has(path)) continue;
+      if (!isSafeSyncPath(path, this.configDir) || isExcluded(path)) continue;
+      // The listing can lag or filter; only trust the disk for the final call.
+      if (await this.vault.exists(path)) continue;
+      missing.push(path);
+    }
+    if (missing.length === 0) return;
+
+    if (missing.length >= MASS_CHANGE_MIN_AFFECTED && missing.length / tracked.length >= MASS_CHANGE_RATIO) {
+      const proceed = await this.onMassChange(missing.length, tracked.length);
+      if (!proceed) return;
+    }
+
+    let failures = 0;
+    for (const path of missing) {
+      try {
+        await this.pushDelete(path);
+      } catch (e) {
+        // 409 = another device changed the file since we last saw it: the
+        // server keeps it, and so do we (state entry stays).
+        failures++;
+        console.error(`[vault-sync] reconcile: failed to delete "${path}" on the server:`, e);
+        if (failures >= RECONCILE_MAX_FAILURES) {
+          console.warn('[vault-sync] reconcile: too many failures, will retry at next start');
+          return;
+        }
+      }
+    }
+  }
+
+  async initialSync(): Promise<InitialSyncResult> {
     const changes = await this.client.getChanges(0);
 
-    // Build server file set
+    // Build server file set, and remember when each currently-deleted path
+    // was deleted (seconds, server clock).
     const serverFiles = new Map<string, string>(); // path → hash
+    const deletedAt = new Map<string, number>();
     for (const c of changes) {
-      if (c.action === 'modified') serverFiles.set(c.path, c.hash);
-      else serverFiles.delete(c.path);
+      if (c.action === 'modified') {
+        serverFiles.set(c.path, c.hash);
+        deletedAt.delete(c.path);
+      } else {
+        serverFiles.delete(c.path);
+        deletedAt.set(c.path, c.ts);
+      }
     }
 
     // Download server files (server wins on conflict)
@@ -173,10 +253,23 @@ export class SyncEngine {
     }
 
     // Upload local files not on server
+    const skippedDeleted: string[] = [];
     const localPaths = await this.vault.listAll();
     for (const path of localPaths) {
       if (serverFiles.has(path)) continue; // already handled above
       try {
+        // "Not on the server" is ambiguous: never uploaded, or deleted there.
+        // A local copy that isn't newer than the deletion is a stale leftover
+        // (e.g. a device that was offline) — uploading it would resurrect the
+        // file everywhere. Leave it alone and tell the user instead.
+        const deletedTs = deletedAt.get(path);
+        if (deletedTs !== undefined) {
+          const mtime = await this.vault.mtime(path);
+          if (mtime !== null && Math.floor(mtime / 1000) <= deletedTs) {
+            skippedDeleted.push(path);
+            continue;
+          }
+        }
         const data = await this.vault.readFile(path);
         await this.client.putFile(path, data, '');
         const hash = await sha256hex(data);
@@ -187,5 +280,6 @@ export class SyncEngine {
     }
 
     await this.state.setLastSyncTimestamp(Math.floor(Date.now() / 1000));
+    return { skippedDeleted };
   }
 }

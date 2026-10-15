@@ -4,7 +4,7 @@ import { createState, PersistedSyncState, StateStorage } from './state';
 import { SyncClient } from './client';
 import { SyncEngine, VaultAdapter } from './engine';
 import { SSEClient } from './sse';
-import { writeFileResilient } from './vaultio';
+import { writeFileResilient, pruneEmptyParents } from './vaultio';
 import { PairingClient, PairResult, PAIRING_PROTOCOL_ACTION, parsePairingParams } from './pairing';
 import { errorMessage } from './errors';
 import { OnboardingModal } from './onboardingWizard';
@@ -67,9 +67,19 @@ export default class VaultSyncPlugin extends Plugin {
     if (!this.engine) await this.initEngine();
     this.setStatus('syncing');
     try {
-      await this.engine.initialSync();
+      const { skippedDeleted } = await this.engine.initialSync();
       this.setStatus('synced');
       new Notice('Initial sync complete');
+      if (skippedDeleted.length > 0) {
+        // Not uploaded: the server had these deleted and the local copies are
+        // not newer. Say so, so nothing silently differs between devices.
+        console.warn('[vault-sync] initial sync skipped files deleted on the server:', skippedDeleted);
+        new Notice(
+          `${skippedDeleted.length} local file(s) were deleted on the server and were not uploaded. ` +
+          'Delete them here too, or edit them to keep them.',
+          10000,
+        );
+      }
     } catch (e) {
       this.setStatus('error');
       new Notice(`Initial sync failed: ${errorMessage(e)}`);
@@ -143,6 +153,11 @@ export default class VaultSyncPlugin extends Plugin {
     // straight back. The per-file echo guard in push() also covers this, but
     // ordering avoids a pointless burst of no-op pushes at startup.
     await this.runPull();
+
+    // Then send deletions made while the plugin wasn't listening (see
+    // SyncEngine.reconcileDeletions). Still before the listeners, so a file
+    // removed here can't also be reported by a 'delete' event.
+    await this.runReconcile();
 
     if (!this.listenersRegistered) {
       this.listenersRegistered = true;
@@ -238,6 +253,10 @@ export default class VaultSyncPlugin extends Plugin {
           .map((f: TFile) => f.path)
           .filter((p: string) => !this.isExcluded(p));
       },
+      // Straight to disk through the adapter, not the Obsidian file cache.
+      exists: (path) => vault.adapter.exists(path),
+      mtime: async (path) => (await vault.adapter.stat(path))?.mtime ?? null,
+      pruneEmptyParents: (path) => pruneEmptyParents(vault, path, vault.configDir),
     };
   }
 
@@ -260,6 +279,15 @@ export default class VaultSyncPlugin extends Plugin {
       this.debounceMap.delete(file.path);
     }
     this.engine?.pushDelete(file.path).catch(console.error);
+  }
+
+  private async runReconcile(): Promise<void> {
+    if (!this.engine) return;
+    try {
+      await this.engine.reconcileDeletions((path) => this.isExcluded(path));
+    } catch (e) {
+      console.error('Vault sync reconcile error:', e);
+    }
   }
 
   private async runPull(): Promise<void> {
