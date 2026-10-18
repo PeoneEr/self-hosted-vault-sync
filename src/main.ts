@@ -9,6 +9,7 @@ import { PairingClient, PairResult, PAIRING_PROTOCOL_ACTION, parsePairingParams 
 import { errorMessage } from './errors';
 import { OnboardingModal } from './onboardingWizard';
 import { MassChangeModal } from './massChangeModal';
+import { SyncLog, Throttle, LogEntry } from './synclog';
 
 // The full shape of what this plugin persists via loadData()/saveData() —
 // settings fields plus the sync engine's own state, stored together under
@@ -21,6 +22,7 @@ interface PluginData {
   syncInterval?: number;
   exclude?: string[];
   syncState?: PersistedSyncState;
+  syncLog?: LogEntry[];
 }
 
 export default class VaultSyncPlugin extends Plugin {
@@ -30,6 +32,12 @@ export default class VaultSyncPlugin extends Plugin {
   private statusBarItem!: HTMLElement;
   private pollIntervalId?: number;
   private listenersRegistered = false;
+  syncLog = new SyncLog();
+  // When the last pull finished without throwing (this session); shown in settings.
+  lastPullAt: number | null = null;
+  // Mobile has no status bar or console, so failures surface as a Notice —
+  // at most one per 10 minutes so a persistent error doesn't spam.
+  private errorNotice = new Throttle(10 * 60 * 1000);
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -189,6 +197,12 @@ export default class VaultSyncPlugin extends Plugin {
     // live connection to the old one.
     this.sseClient?.disconnect();
 
+    const saved = ((await this.loadData()) as PluginData | undefined)?.syncLog;
+    this.syncLog = new SyncLog(saved, async (entries) => {
+      const cur = ((await this.loadData()) as PluginData | undefined) ?? {};
+      await this.saveData({ ...cur, syncLog: entries });
+    });
+
     const storage: StateStorage = {
       load: async () => {
         const d = (await this.loadData()) as PluginData | undefined;
@@ -208,7 +222,7 @@ export default class VaultSyncPlugin extends Plugin {
       this.setStatus('conflict');
     }, this.app.vault.configDir, (affected, known) => {
       return new MassChangeModal(this.app, affected, known).waitForChoice();
-    });
+    }, this.syncLog);
 
     this.sseClient = new SSEClient(
       this.settings.serverUrl,
@@ -278,7 +292,10 @@ export default class VaultSyncPlugin extends Plugin {
       window.clearTimeout(pending);
       this.debounceMap.delete(file.path);
     }
-    this.engine?.pushDelete(file.path).catch(console.error);
+    this.engine?.pushDelete(file.path).catch((e) => {
+      console.error(e);
+      this.logError(`delete "${file.path}"`, e);
+    });
   }
 
   private async runReconcile(): Promise<void> {
@@ -294,12 +311,29 @@ export default class VaultSyncPlugin extends Plugin {
     if (!this.engine) return;
     this.setStatus('syncing');
     try {
-      await this.engine.pull();
-      this.setStatus('synced');
+      const r = await this.engine.pull();
+      this.lastPullAt = Date.now();
+      if (r.failed > 0) {
+        this.setStatus('error');
+        this.notifyMobileError(`${r.failed} file(s) failed to sync. Details: plugin settings → Sync log.`);
+      } else {
+        this.setStatus('synced');
+      }
     } catch (e) {
       this.setStatus('error');
       console.error('Vault sync pull error:', e);
+      this.logError('pull', e);
+      this.notifyMobileError(`Sync failed: ${errorMessage(e)}`);
     }
+  }
+
+  private logError(what: string, e: unknown): void {
+    this.syncLog.add('error', `${what}: ${errorMessage(e)}`);
+    this.syncLog.save().catch(console.error);
+  }
+
+  private notifyMobileError(msg: string): void {
+    if (Platform.isMobile && this.errorNotice.allow()) new Notice(msg, 8000);
   }
 
   private async runPush(path: string): Promise<void> {
@@ -311,6 +345,7 @@ export default class VaultSyncPlugin extends Plugin {
     } catch (e) {
       this.setStatus('error');
       console.error(`Sync push error (${path}):`, e);
+      this.logError(`push "${path}"`, e);
     }
   }
 

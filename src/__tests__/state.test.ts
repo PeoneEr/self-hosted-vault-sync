@@ -48,3 +48,28 @@ test('setLastSyncTimestamp updates and persists', async () => {
     expect.objectContaining({ lastSyncTimestamp: 12345 })
   );
 });
+
+test('deferSaves keeps writes in memory until flush', async () => {
+  const storage = makeMockStorage({});
+  const state = await createState(storage);
+  state.deferSaves = true;
+  await state.setFileHash('a.md', 'h1');
+  await state.setFileHash('b.md', 'h2');
+  await state.setLastSyncTimestamp(7);
+  expect(storage.save).not.toHaveBeenCalled();
+
+  await state.flush();
+  expect(storage.save).toHaveBeenCalledTimes(1);
+  expect(storage.save).toHaveBeenCalledWith({ lastSyncTimestamp: 7, files: { 'a.md': 'h1', 'b.md': 'h2' } });
+
+  await state.flush(); // nothing dirty any more
+  expect(storage.save).toHaveBeenCalledTimes(1);
+});
+
+test('mutators save immediately when saves are not deferred', async () => {
+  const storage = makeMockStorage({});
+  const state = await createState(storage);
+  await state.setFileHash('a.md', 'h1');
+  await state.removeFileHash('a.md');
+  expect(storage.save).toHaveBeenCalledTimes(2);
+});

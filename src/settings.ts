@@ -123,6 +123,42 @@ export class SyncSettingTab extends PluginSettingTab {
         }));
 
     this.renderDevices(devicesListEl).catch(console.error);
+
+    new Setting(containerEl).setName('Sync log').setHeading();
+    const logEl = containerEl.createDiv();
+    this.renderLog(logEl);
+  }
+
+  // Mobile Obsidian has no console, so this is where a failing sync becomes
+  // visible: recent events plus a one-tap copy to paste into a bug report.
+  private renderLog(container: HTMLElement): void {
+    container.empty();
+    const last = this.plugin.lastPullAt;
+    new Setting(container)
+      .setName(`Version ${this.plugin.manifest.version}`)
+      .setDesc(`Last successful pull: ${last ? new Date(last).toLocaleString() : 'not yet this session'}`)
+      .addButton(b => b
+        .setButtonText('Refresh')
+        .onClick(() => this.renderLog(container)))
+      .addButton(b => b
+        .setButtonText('Copy log')
+        .onClick(async () => {
+          try {
+            await navigator.clipboard.writeText(this.plugin.syncLog.toText() || '(log is empty)');
+            new Notice('Sync log copied');
+          } catch (e) {
+            new Notice(`Could not copy: ${errorMessage(e)}`);
+          }
+        }));
+
+    const entries = this.plugin.syncLog.entries();
+    if (entries.length === 0) {
+      container.createEl('p', { text: 'No events yet.' });
+      return;
+    }
+    const lines = entries.slice(-30).reverse()
+      .map(e => `${new Date(e.ts).toLocaleTimeString()} ${e.kind} ${e.msg}`);
+    container.createEl('pre', { text: lines.join('\n') });
   }
 
   private async renderDevices(container: HTMLElement): Promise<void> {

@@ -232,7 +232,7 @@ test('pull: one failing file does not abort the whole pull', async () => {
   });
 
   const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
-  await expect(engine.pull()).resolves.toBeUndefined();
+  await expect(engine.pull()).resolves.toMatchObject({ failed: 1, downloaded: 1 });
 
   // The healthy file is still written, and the broken one is skipped — not fatal.
   expect(vault.writeFile).toHaveBeenCalledWith('good.md', good);
@@ -657,4 +657,205 @@ describe('initialSync: does not resurrect server-side deletions', () => {
     expect(client.putFile).toHaveBeenCalledWith('x.md', expect.anything(), '');
     expect(result.skippedDeleted).toEqual([]);
   });
+});
+
+// --- pull speed-up: collapse, skip, batching, concurrency, coalescing ---
+
+const buf = (s: string) => new TextEncoder().encode(s).buffer as ArrayBuffer;
+
+test('pull: downloads a path once however many times the server lists it', async () => {
+  const vault = makeVault({});
+  const state = await createState(makeStorage({}));
+  const client = makeClient({
+    getChanges: jest.fn(async () => [
+      { path: 'a.md', hash: 'h1', ts: 10, action: 'modified' as const },
+      { path: 'a.md', hash: 'h2', ts: 20, action: 'modified' as const },
+      { path: 'a.md', hash: 'h3', ts: 30, action: 'modified' as const },
+    ]),
+    getFile: jest.fn(async () => buf('v3')),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  await engine.pull();
+
+  expect(client.getFile).toHaveBeenCalledTimes(1);
+  expect(state.files['a.md']).toBe('h3');
+  expect(state.lastSyncTimestamp).toBe(30);
+});
+
+test('pull: modified then deleted ends up deleted and downloads nothing', async () => {
+  const vault = makeVault({ 'a.md': 'old' });
+  const state = await createState(makeStorage({ files: { 'a.md': 'h0' } }));
+  const client = makeClient({
+    getChanges: jest.fn(async () => [
+      { path: 'a.md', hash: 'h1', ts: 10, action: 'modified' as const },
+      { path: 'a.md', hash: '', ts: 20, action: 'deleted' as const },
+    ]),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  await engine.pull();
+
+  expect(client.getFile).not.toHaveBeenCalled();
+  expect(vault.deleteFile).toHaveBeenCalledWith('a.md');
+  expect(state.files['a.md']).toBeUndefined();
+});
+
+test('pull: does not download a file whose hash already matches', async () => {
+  const vault = makeVault({ 'a.md': 'same' });
+  const state = await createState(makeStorage({ files: { 'a.md': 'h1' } }));
+  const client = makeClient({
+    getChanges: jest.fn(async () => [{ path: 'a.md', hash: 'h1', ts: 50, action: 'modified' as const }]),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  const r = await engine.pull();
+
+  expect(client.getFile).not.toHaveBeenCalled();
+  expect(vault.writeFile).not.toHaveBeenCalled();
+  expect(r).toMatchObject({ downloaded: 0, skipped: 1 });
+  expect(state.lastSyncTimestamp).toBe(50); // cursor still advances
+});
+
+test('pull: downloads at most 4 files at once', async () => {
+  const vault = makeVault({});
+  const state = await createState(makeStorage({}));
+  let inFlight = 0;
+  let peak = 0;
+  const client = makeClient({
+    getChanges: jest.fn(async () =>
+      Array.from({ length: 20 }, (_, i) => ({ path: `f${i}.md`, hash: `h${i}`, ts: i + 1, action: 'modified' as const })),
+    ),
+    getFile: jest.fn(async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      for (let i = 0; i < 5; i++) await Promise.resolve(); // let other downloads start
+      inFlight--;
+      return buf('x');
+    }),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  await engine.pull();
+
+  expect(client.getFile).toHaveBeenCalledTimes(20);
+  expect(peak).toBeLessThanOrEqual(4);
+  expect(peak).toBeGreaterThan(1);
+});
+
+test('pull: one failing file does not stop the others and is logged', async () => {
+  const { SyncLog } = await import('../synclog');
+  const log = new SyncLog();
+  const vault = makeVault({});
+  const state = await createState(makeStorage({}));
+  const client = makeClient({
+    getChanges: jest.fn(async () => [
+      { path: 'bad.md', hash: 'b', ts: 1, action: 'modified' as const },
+      { path: 'good.md', hash: 'g', ts: 2, action: 'modified' as const },
+    ]),
+    getFile: jest.fn(async (p: string) => {
+      if (p === 'bad.md') throw new Error('getFile failed: 404');
+      return buf('ok');
+    }),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian', undefined, log);
+  const r = await engine.pull();
+
+  expect(r).toMatchObject({ downloaded: 1, failed: 1 });
+  expect(state.files['good.md']).toBe('g');
+  expect(state.lastSyncTimestamp).toBe(2);
+  const text = log.toText();
+  expect(text).toContain('error');
+  expect(text).toContain('bad.md');
+  expect(text).toContain('getFile failed: 404');
+});
+
+test('pull: persists state in batches, not once per file, and once at the end', async () => {
+  const vault = makeVault({});
+  const storage = makeStorage({});
+  const state = await createState(storage);
+  const client = makeClient({
+    getChanges: jest.fn(async () =>
+      Array.from({ length: 120 }, (_, i) => ({ path: `f${i}.md`, hash: `h${i}`, ts: i + 1, action: 'modified' as const })),
+    ),
+    getFile: jest.fn(async () => buf('x')),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  await engine.pull();
+
+  // 120 files: flushes at 50 and 100, plus the final one — not 120+.
+  expect((storage.save as jest.Mock).mock.calls.length).toBeLessThanOrEqual(4);
+  const saved = (storage.save as jest.Mock).mock.calls.at(-1)[0];
+  expect(Object.keys(saved.files)).toHaveLength(120);
+  expect(saved.lastSyncTimestamp).toBe(120);
+  expect(state.deferSaves).toBe(false);
+});
+
+test('pull: state is saved even when the pull throws midway', async () => {
+  const vault = makeVault({});
+  const storage = makeStorage({});
+  const state = await createState(storage);
+  const client = makeClient({
+    getChanges: jest.fn(async () => [{ path: 'a.md', hash: 'h', ts: 1, action: 'modified' as const }]),
+    getFile: jest.fn(async () => buf('x')),
+  });
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  // Make the cursor write blow up: hashes already applied must still be flushed.
+  state.setLastSyncTimestamp = jest.fn(async () => { throw new Error('disk full'); });
+
+  await expect(engine.pull()).rejects.toThrow('disk full');
+  expect(state.deferSaves).toBe(false);
+  const saved = (storage.save as jest.Mock).mock.calls.at(-1)[0];
+  expect(saved.files['a.md']).toBe('h');
+});
+
+test('pull: a second call during a pull does not run concurrently, but is not lost', async () => {
+  const vault = makeVault({});
+  const state = await createState(makeStorage({}));
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  let running = 0;
+  let peak = 0;
+  let calls = 0;
+  const client = makeClient({
+    getChanges: jest.fn(async () => {
+      calls++;
+      running++;
+      peak = Math.max(peak, running);
+      if (calls === 1) await gate;
+      running--;
+      return [];
+    }),
+  });
+
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  const first = engine.pull();
+  const second = engine.pull(); // e.g. SSE event or poll timer mid-pull
+  release();
+  await Promise.all([first, second]);
+
+  expect(peak).toBe(1);
+  expect(calls).toBe(2); // the mid-pull signal triggered one follow-up pull
+});
+
+test('pull: overlapping signals coalesce into a single follow-up', async () => {
+  const vault = makeVault({});
+  const state = await createState(makeStorage({}));
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  let calls = 0;
+  const client = makeClient({
+    getChanges: jest.fn(async () => {
+      calls++;
+      if (calls === 1) await gate;
+      return [];
+    }),
+  });
+  const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+  const all = [engine.pull(), engine.pull(), engine.pull(), engine.pull()];
+  release();
+  await Promise.all(all);
+  expect(calls).toBe(2);
 });
