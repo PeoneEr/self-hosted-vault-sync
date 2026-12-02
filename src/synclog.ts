@@ -3,7 +3,7 @@
 // without it a failing sync is invisible. Holds only metadata (time, kind, path,
 // error text) — never file contents or the token.
 
-export type LogKind = 'pull' | 'push' | 'delete' | 'error' | 'info';
+export type LogKind = 'pull' | 'push' | 'delete' | 'conflict' | 'error' | 'info';
 
 export interface LogEntry {
   ts: number; // ms since epoch

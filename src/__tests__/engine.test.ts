@@ -1,7 +1,9 @@
-import { SyncEngine, VaultAdapter } from '../engine';
+import { localCopyPath, SyncEngine, VaultAdapter } from '../engine';
 import { SyncClient } from '../client';
 import { createState, StateStorage } from '../state';
 import { sha256hex } from '../util';
+import { SyncLog } from '../synclog';
+import { HttpError } from '../errors';
 
 function makeVault(files: Record<string, string> = {}): jest.Mocked<VaultAdapter> {
   const store: Record<string, Uint8Array> = {};
@@ -858,4 +860,327 @@ test('pull: overlapping signals coalesce into a single follow-up', async () => {
   release();
   await Promise.all(all);
   expect(calls).toBe(2);
+});
+
+describe('conflict tracking and resolution', () => {
+  test('push records conflict with serverHash and suppresses repeated PUT storm', async () => {
+    const vault = makeVault({ 'notes/foo.md': 'local v1' });
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'stale' } }));
+    const putFile = jest.fn(async () => ({ conflict: true, currentHash: 'srv-hash' }));
+    const client = makeClient({ putFile });
+    const onConflict = jest.fn();
+    const log = new SyncLog();
+    const engine = new SyncEngine(client, vault, state, onConflict, '.obsidian', undefined, log);
+
+    expect(await engine.push('notes/foo.md')).toBe('conflict');
+    expect(engine.hasConflict('notes/foo.md')).toBe(true);
+    expect(engine.getConflicts()).toEqual([{ path: 'notes/foo.md', serverHash: 'srv-hash' }]);
+    expect(onConflict).toHaveBeenCalledTimes(1);
+    expect(log.entries().some(e => e.kind === 'conflict')).toBe(true);
+
+    // Further edits while conflicted must NOT keep calling PUT /file/*
+    await vault.writeFile('notes/foo.md', buf('local v2'));
+    expect(await engine.push('notes/foo.md')).toBe('conflict');
+    expect(putFile).toHaveBeenCalledTimes(1);
+    expect(onConflict).toHaveBeenCalledTimes(1);
+  });
+
+  test('push clears conflict automatically if local file matches serverHash', async () => {
+    const srvData = buf('server version');
+    const srvHash = await sha256hex(srvData);
+    const vault = makeVault({ 'notes/foo.md': 'local v1' });
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'stale' } }));
+    const client = makeClient({
+      putFile: jest.fn(async () => ({ conflict: true, currentHash: srvHash })),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('notes/foo.md');
+    expect(engine.hasConflict('notes/foo.md')).toBe(true);
+
+    // User edits file to match server content
+    await vault.writeFile('notes/foo.md', srvData);
+    expect(await engine.push('notes/foo.md')).toBe('skipped');
+    expect(engine.hasConflict('notes/foo.md')).toBe(false);
+    expect(state.files['notes/foo.md']).toBe(srvHash);
+  });
+
+  test('resolveKeepLocal uploads against serverHash and clears conflict', async () => {
+    const vault = makeVault({ 'notes/foo.md': 'local mine' });
+    const localHash = await sha256hex(buf('local mine'));
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'stale' } }));
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'srv-h1' })
+      .mockResolvedValueOnce({ conflict: false, currentHash: localHash });
+    const client = makeClient({ putFile });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('notes/foo.md');
+    const res = await engine.resolveKeepLocal('notes/foo.md');
+
+    expect(res).toBe('resolved');
+    expect(putFile).toHaveBeenLastCalledWith('notes/foo.md', expect.any(ArrayBuffer), 'srv-h1');
+    expect(engine.hasConflict('notes/foo.md')).toBe(false);
+    expect(state.files['notes/foo.md']).toBe(localHash);
+  });
+
+  test('resolveKeepLocal fetches server file for base hash when X-Current-Hash was omitted', async () => {
+    const srvBytes = buf('older server body');
+    const srvHash = await sha256hex(srvBytes);
+    const localHash = await sha256hex(buf('local edit'));
+    const vault = makeVault({ 'notes/foo.md': 'local edit' });
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'stale' } }));
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true }) // old server without X-Current-Hash
+      .mockResolvedValueOnce({ conflict: false });
+    const client = makeClient({
+      putFile,
+      getFile: jest.fn(async () => srvBytes),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('notes/foo.md');
+    expect(await engine.resolveKeepLocal('notes/foo.md')).toBe('resolved');
+    expect(client.getFile).toHaveBeenCalledWith('notes/foo.md');
+    expect(putFile).toHaveBeenLastCalledWith('notes/foo.md', expect.any(ArrayBuffer), srvHash);
+    expect(state.files['notes/foo.md']).toBe(localHash);
+  });
+
+  test('resolveKeepLocal keeps updated serverHash when another race happens', async () => {
+    const vault = makeVault({ 'notes/foo.md': 'local edit' });
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'stale' } }));
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'srv-h1' })
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'srv-h2' });
+    const client = makeClient({ putFile });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('notes/foo.md');
+    expect(await engine.resolveKeepLocal('notes/foo.md')).toBe('conflict');
+    expect(engine.getConflicts()).toEqual([{ path: 'notes/foo.md', serverHash: 'srv-h2' }]);
+  });
+
+  test('resolveKeepServer overwrites local file, updates state, and clears conflict', async () => {
+    const srvBytes = buf('canonical server content');
+    const srvHash = await sha256hex(srvBytes);
+    const vault = makeVault({ 'notes/foo.md': 'local stale' });
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'old' } }));
+    const client = makeClient({
+      putFile: jest.fn(async () => ({ conflict: true, currentHash: srvHash })),
+      getFile: jest.fn(async () => srvBytes),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('notes/foo.md');
+    await engine.resolveKeepServer('notes/foo.md');
+
+    expect(new TextDecoder().decode(await vault.readFile('notes/foo.md'))).toBe('canonical server content');
+    expect(state.files['notes/foo.md']).toBe(srvHash);
+    expect(engine.hasConflict('notes/foo.md')).toBe(false);
+  });
+
+  test('resolveKeepBoth saves syncable local copy and pulls server version', async () => {
+    const srvBytes = buf('server text');
+    const srvHash = await sha256hex(srvBytes);
+    const localHash = await sha256hex(buf('local text'));
+    const vault = makeVault({ 'dir/note.md': 'local text' });
+    const state = await createState(makeStorage({ files: { 'dir/note.md': 'old' } }));
+    const order: string[] = [];
+    const origSetFileHash = state.setFileHash.bind(state);
+    state.setFileHash = jest.fn(async (p, h) => {
+      order.push(`state:${p}`);
+      await origSetFileHash(p, h);
+    });
+    const origWriteFile = vault.writeFile;
+    vault.writeFile = jest.fn(async (p, d) => {
+      order.push(`write:${p}`);
+      await origWriteFile(p, d);
+    });
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true, currentHash: srvHash })
+      .mockImplementationOnce(async (p) => {
+        order.push(`put:${p}`);
+        return { conflict: false, currentHash: localHash };
+      });
+    const client = makeClient({
+      putFile,
+      getFile: jest.fn(async () => srvBytes),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('dir/note.md');
+    const copyPath = await engine.resolveKeepBoth('dir/note.md', new Date(2026, 11, 2, 10, 15, 30));
+
+    expect(copyPath).toBe('dir/note (local copy 2026-12-02 10-15-30).md');
+    expect(copyPath).not.toMatch(/\.conflict\.\d{4}-\d{2}-\d{2}T[\d.-]+\.md$/);
+    // Copy must be uploaded and hashed in state BEFORE writing to vault (echo-loop safe).
+    expect(order.indexOf(`put:${copyPath}`)).toBeLessThan(order.indexOf(`state:${copyPath}`));
+    expect(order.indexOf(`state:${copyPath}`)).toBeLessThan(order.indexOf(`write:${copyPath}`));
+    expect(new TextDecoder().decode(await vault.readFile(copyPath))).toBe('local text');
+    expect(new TextDecoder().decode(await vault.readFile('dir/note.md'))).toBe('server text');
+    expect(putFile).toHaveBeenNthCalledWith(2, copyPath, expect.any(ArrayBuffer), '');
+    expect(state.files[copyPath]).toBe(localHash);
+    expect(state.files['dir/note.md']).toBe(srvHash);
+    expect(engine.hasConflict('dir/note.md')).toBe(false);
+  });
+
+  test('resolveKeepBoth throws without overwriting canonical file if copy PUT conflicts', async () => {
+    const vault = makeVault({ 'dir/note.md': 'local text' });
+    const state = await createState(makeStorage({ files: { 'dir/note.md': 'old' } }));
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'srv-h' })
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'other' });
+    const client = makeClient({ putFile });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('dir/note.md');
+    await expect(engine.resolveKeepBoth('dir/note.md', new Date(2026, 11, 2, 10, 15, 30)))
+      .rejects.toThrow('Conflict while saving local copy');
+    expect(new TextDecoder().decode(await vault.readFile('dir/note.md'))).toBe('local text');
+    expect(engine.hasConflict('dir/note.md')).toBe(true);
+  });
+
+  test('resolveKeepLocal rethrows non-404 errors when fallback fetch fails, but falls back on 404', async () => {
+    const localHash = await sha256hex(buf('local edit'));
+    const vault = makeVault({ 'notes/foo.md': 'local edit' });
+    const state = await createState(makeStorage({ files: { 'notes/foo.md': 'stale' } }));
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true }) // omits X-Current-Hash
+      .mockResolvedValueOnce({ conflict: false });
+    const getFile = jest.fn()
+      .mockRejectedValueOnce(new HttpError('getFile failed: 500', 500))
+      .mockRejectedValueOnce(new HttpError('getFile failed: 404', 404));
+    const engine = new SyncEngine(makeClient({ putFile, getFile }), vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('notes/foo.md');
+    await expect(engine.resolveKeepLocal('notes/foo.md')).rejects.toThrow('getFile failed: 500');
+    expect(putFile).toHaveBeenCalledTimes(1);
+
+    expect(await engine.resolveKeepLocal('notes/foo.md')).toBe('resolved');
+    expect(putFile).toHaveBeenLastCalledWith('notes/foo.md', expect.any(ArrayBuffer), '');
+    expect(state.files['notes/foo.md']).toBe(localHash);
+  });
+
+  test('localCopyPath formats paths with and without folders or extensions', () => {
+    const ts = new Date(2026, 0, 5, 9, 8, 7);
+    expect(localCopyPath('a.md', ts)).toBe('a (local copy 2026-01-05 09-08-07).md');
+    expect(localCopyPath('folder/noext', ts)).toBe('folder/noext (local copy 2026-01-05 09-08-07)');
+  });
+
+  test('pull preserves conflicted file on server delete as serverDeleted and refreshes serverHash on edit', async () => {
+    const vault = makeVault({ 'a.md': 'local edit', 'b.md': 'local edit b', 'c.md': 'local edit c' });
+    const state = await createState(makeStorage({ files: { 'a.md': 'old-a', 'b.md': 'old-b', 'c.md': 'old-c' } }));
+    const putFile = jest.fn(async () => ({ conflict: true, currentHash: 'srv-1' }));
+    const client = makeClient({
+      putFile,
+      getChanges: jest.fn(async () => [
+        { path: 'a.md', hash: 'srv-2', ts: 10, action: 'modified' as const },
+        { path: 'b.md', hash: '', ts: 11, action: 'deleted' as const },
+        { path: 'c.md', hash: '', ts: 12, action: 'deleted' as const },
+      ]),
+      getFile: jest.fn(async () => buf('newer server a')),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('a.md');
+    await engine.push('b.md');
+    await engine.push('c.md');
+    await engine.pull();
+
+    // Preserved local files on b.md and c.md despite server delete; marked serverDeleted.
+    expect(await vault.exists('b.md')).toBe(true);
+    expect(await vault.exists('c.md')).toBe(true);
+    expect(engine.getConflicts()).toEqual([
+      { path: 'a.md', serverHash: 'srv-2' },
+      { path: 'b.md', serverHash: '', serverDeleted: true },
+      { path: 'c.md', serverHash: '', serverDeleted: true },
+    ]);
+
+    // Resolving via keepServer deletes locally; via keepLocal re-uploads with empty base hash.
+    await engine.resolveKeepServer('b.md');
+    expect(await vault.exists('b.md')).toBe(false);
+    expect(engine.hasConflict('b.md')).toBe(false);
+
+    putFile.mockResolvedValueOnce({ conflict: false, currentHash: 'reup-c' });
+    expect(await engine.resolveKeepLocal('c.md')).toBe('resolved');
+    expect(putFile).toHaveBeenLastCalledWith('c.md', expect.any(ArrayBuffer), '');
+    expect(engine.hasConflict('c.md')).toBe(false);
+  });
+
+  test('resolveKeepBoth aborts before creating any copy when getFile fails with 500', async () => {
+    const vault = makeVault({ 'dir/note.md': 'local text' });
+    const state = await createState(makeStorage({ files: { 'dir/note.md': 'old' } }));
+    const putFile = jest.fn(async () => ({ conflict: true, currentHash: 'srv-h' }));
+    const client = makeClient({
+      putFile,
+      getFile: jest.fn(async () => { throw new HttpError('getFile failed: 500', 500); }),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('dir/note.md');
+    await expect(engine.resolveKeepBoth('dir/note.md', new Date(2026, 11, 2, 10, 15, 30)))
+      .rejects.toThrow('getFile failed: 500');
+    expect(putFile).toHaveBeenCalledTimes(1);
+    expect(vault.writeFile).not.toHaveBeenCalled();
+    expect(engine.hasConflict('dir/note.md')).toBe(true);
+  });
+
+  test('resolveKeepBoth throws when serverDeleted re-upload hits a new conflict', async () => {
+    const vault = makeVault({ 'b.md': 'local edit b' });
+    const state = await createState(makeStorage({ files: { 'b.md': 'old-b' } }));
+    const putFile = jest.fn()
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'srv-1' })
+      .mockResolvedValueOnce({ conflict: true, currentHash: 'srv-recreated' });
+    const client = makeClient({
+      putFile,
+      getChanges: jest.fn(async () => [{ path: 'b.md', hash: '', ts: 11, action: 'deleted' as const }]),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('b.md');
+    await engine.pull();
+    expect(engine.getConflicts()).toEqual([{ path: 'b.md', serverHash: '', serverDeleted: true }]);
+
+    await expect(engine.resolveKeepBoth('b.md')).rejects.toThrow('changed on the server');
+    expect(engine.getConflicts()).toEqual([{ path: 'b.md', serverHash: 'srv-recreated' }]);
+  });
+
+  test('pull keeps conflict when state.files matches change.hash while local file differs', async () => {
+    const vault = makeVault({ 'a.md': 'unsynced local edit' });
+    const state = await createState(makeStorage({ files: { 'a.md': 'base-h' } }));
+    const client = makeClient({
+      putFile: jest.fn(async () => ({ conflict: true, currentHash: 'base-h' })),
+      getChanges: jest.fn(async () => [{ path: 'a.md', hash: 'base-h', ts: 20, action: 'modified' as const }]),
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('a.md');
+    await engine.pull();
+
+    expect(engine.hasConflict('a.md')).toBe(true);
+  });
+
+  test('pushDelete keeps conflict when deleteFile fails and clears it on success', async () => {
+    const vault = makeVault({ 'a.md': 'local edit' });
+    const state = await createState(makeStorage({ files: { 'a.md': 'old-h' } }));
+    const deleteFile = jest.fn()
+      .mockRejectedValueOnce(new HttpError('deleteFile failed: 409', 409))
+      .mockResolvedValueOnce(undefined);
+    const client = makeClient({
+      putFile: jest.fn(async () => ({ conflict: true, currentHash: 'srv-h' })),
+      deleteFile,
+    });
+    const engine = new SyncEngine(client, vault, state, jest.fn(), '.obsidian');
+
+    await engine.push('a.md');
+    expect(engine.hasConflict('a.md')).toBe(true);
+
+    await expect(engine.pushDelete('a.md')).rejects.toThrow('deleteFile failed: 409');
+    expect(engine.hasConflict('a.md')).toBe(true);
+    expect(state.files['a.md']).toBe('old-h');
+
+    await engine.pushDelete('a.md');
+    expect(engine.hasConflict('a.md')).toBe(false);
+    expect(state.files['a.md']).toBeUndefined();
+  });
 });

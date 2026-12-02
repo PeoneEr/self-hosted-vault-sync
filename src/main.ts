@@ -2,13 +2,14 @@ import { Notice, ObsidianProtocolData, Platform, Plugin, TFile } from 'obsidian'
 import { SyncSettings, SyncSettingTab, DEFAULT_SETTINGS, defaultExcludePatterns } from './settings';
 import { createState, PersistedSyncState, StateStorage } from './state';
 import { SyncClient } from './client';
-import { SyncEngine, VaultAdapter } from './engine';
+import { ConflictInfo, SyncEngine, VaultAdapter } from './engine';
 import { SSEClient } from './sse';
 import { writeFileResilient, pruneEmptyParents } from './vaultio';
 import { PairingClient, PairResult, PAIRING_PROTOCOL_ACTION, parsePairingParams } from './pairing';
-import { errorMessage } from './errors';
+import { errorMessage, isNotFoundError } from './errors';
 import { OnboardingModal } from './onboardingWizard';
 import { MassChangeModal } from './massChangeModal';
+import { ConflictModal } from './conflictModal';
 import { SyncLog, Throttle, LogEntry } from './synclog';
 
 // The full shape of what this plugin persists via loadData()/saveData() —
@@ -32,6 +33,7 @@ export default class VaultSyncPlugin extends Plugin {
   private statusBarItem!: HTMLElement;
   private pollIntervalId?: number;
   private listenersRegistered = false;
+  private activeConflictModal: string | null = null;
   syncLog = new SyncLog();
   // When the last pull finished without throwing (this session); shown in settings.
   lastPullAt: number | null = null;
@@ -44,7 +46,25 @@ export default class VaultSyncPlugin extends Plugin {
     this.addSettingTab(new SyncSettingTab(this.app, this));
 
     this.statusBarItem = this.addStatusBarItem();
+    this.statusBarItem.addClass('mod-clickable');
+    this.registerDomEvent(this.statusBarItem, 'click', () => {
+      const first = this.getConflicts()[0];
+      if (first) this.openConflictModal(first.path);
+    });
     this.setStatus('idle');
+
+    this.addCommand({
+      id: 'resolve-sync-conflicts',
+      name: 'Resolve sync conflicts',
+      callback: () => {
+        const first = this.getConflicts()[0];
+        if (!first) {
+          new Notice('No unresolved sync conflicts');
+          return;
+        }
+        this.openConflictModal(first.path);
+      },
+    });
 
     this.registerObsidianProtocolHandler(PAIRING_PROTOCOL_ACTION, this.handlePairingUri.bind(this));
 
@@ -76,7 +96,7 @@ export default class VaultSyncPlugin extends Plugin {
     this.setStatus('syncing');
     try {
       const { skippedDeleted } = await this.engine.initialSync();
-      this.setStatus('synced');
+      this.updateIdleStatus();
       new Notice('Initial sync complete');
       if (skippedDeleted.length > 0) {
         // Not uploaded: the server had these deleted and the local copies are
@@ -219,7 +239,10 @@ export default class VaultSyncPlugin extends Plugin {
 
     this.engine = new SyncEngine(client, vault, state, (path) => {
       new Notice(`Sync conflict: ${path}`);
-      this.setStatus('conflict');
+      this.updateIdleStatus();
+      if (!this.activeConflictModal) {
+        this.openConflictModal(path);
+      }
     }, this.app.vault.configDir, (affected, known) => {
       return new MassChangeModal(this.app, affected, known).waitForChoice();
     }, this.syncLog);
@@ -292,10 +315,12 @@ export default class VaultSyncPlugin extends Plugin {
       window.clearTimeout(pending);
       this.debounceMap.delete(file.path);
     }
-    this.engine?.pushDelete(file.path).catch((e) => {
-      console.error(e);
-      this.logError(`delete "${file.path}"`, e);
-    });
+    this.engine?.pushDelete(file.path)
+      .then(() => { this.updateIdleStatus(); })
+      .catch((e) => {
+        console.error(e);
+        this.logError(`delete "${file.path}"`, e);
+      });
   }
 
   private async runReconcile(): Promise<void> {
@@ -317,7 +342,7 @@ export default class VaultSyncPlugin extends Plugin {
         this.setStatus('error');
         this.notifyMobileError(`${r.failed} file(s) failed to sync. Details: plugin settings → Sync log.`);
       } else {
-        this.setStatus('synced');
+        this.updateIdleStatus();
       }
     } catch (e) {
       this.setStatus('error');
@@ -341,7 +366,7 @@ export default class VaultSyncPlugin extends Plugin {
     this.setStatus('syncing');
     try {
       await this.engine.push(path);
-      this.setStatus('synced');
+      this.updateIdleStatus();
     } catch (e) {
       this.setStatus('error');
       console.error(`Sync push error (${path}):`, e);
@@ -349,17 +374,61 @@ export default class VaultSyncPlugin extends Plugin {
     }
   }
 
+  getConflicts(): ConflictInfo[] {
+    return this.engine?.getConflicts() ?? [];
+  }
+
+  openConflictModal(path: string, onDone?: () => void): void {
+    if (!this.engine) return;
+    if (this.activeConflictModal) {
+      new Notice('Close the active conflict dialog first');
+      return;
+    }
+    this.activeConflictModal = path;
+    const vault = this.makeVaultAdapter();
+    new ConflictModal(
+      this.app,
+      path,
+      async () => {
+        const [local, server] = await Promise.all([
+          vault.readFile(path),
+          this.engine.readServerFile(path).catch((e) => {
+            if (isNotFoundError(e)) return null;
+            throw e;
+          }),
+        ]);
+        return { local, server };
+      },
+      {
+        keepLocal: () => this.engine.resolveKeepLocal(path),
+        keepServer: () => this.engine.resolveKeepServer(path),
+        keepBoth: () => this.engine.resolveKeepBoth(path),
+      },
+      () => {
+        this.activeConflictModal = null;
+        this.updateIdleStatus();
+        onDone?.();
+      },
+    ).open();
+  }
+
+  private updateIdleStatus(): void {
+    this.setStatus(this.getConflicts().length > 0 ? 'conflict' : 'synced');
+  }
+
   private isExcluded(path: string): boolean {
     return this.settings.exclude.some(pat => matchGlob(pat, path));
   }
 
   private setStatus(status: 'idle' | 'syncing' | 'synced' | 'error' | 'conflict'): void {
+    const n = this.getConflicts().length;
+    const conflictText = n === 1 ? '⚠ 1 conflict' : n > 1 ? `⚠ ${n} conflicts` : '⚠ conflict';
     const icons: Record<string, string> = {
       idle: '↕ idle',
       syncing: '↕ syncing…',
       synced: '↕ synced',
       error: '✗ sync error',
-      conflict: '⚠ conflict',
+      conflict: conflictText,
     };
     this.statusBarItem.setText(icons[status]);
   }

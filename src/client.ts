@@ -1,10 +1,16 @@
 import { requestUrl } from 'obsidian';
+import { HttpError } from './errors';
 
 export interface Change {
   path: string;
   hash: string;
   ts: number; // server-side Unix timestamp (changelog `ts` field)
   action: 'modified' | 'deleted';
+}
+
+export interface PutResult {
+  conflict: boolean;
+  currentHash?: string;
 }
 
 export class SyncClient {
@@ -20,7 +26,7 @@ export class SyncClient {
       headers: this.headers(),
       throw: false,
     });
-    if (resp.status >= 400) throw new Error(`getChanges failed: ${resp.status}`);
+    if (resp.status >= 400) throw new HttpError(`getChanges failed: ${resp.status}`, resp.status);
     // requestUrl types `.json` as `any`; assert the shape we expect from the
     // server rather than letting `any` propagate to callers.
     return resp.json as Change[];
@@ -32,11 +38,11 @@ export class SyncClient {
       headers: this.headers(),
       throw: false,
     });
-    if (resp.status >= 400) throw new Error(`getFile failed: ${resp.status}`);
+    if (resp.status >= 400) throw new HttpError(`getFile failed: ${resp.status}`, resp.status);
     return resp.arrayBuffer;
   }
 
-  async putFile(path: string, data: ArrayBuffer, baseHash: string): Promise<{ conflict: boolean }> {
+  async putFile(path: string, data: ArrayBuffer, baseHash: string): Promise<PutResult> {
     const resp = await requestUrl({
       url: `${this.serverUrl}/file/${encodeFilePath(path)}`,
       method: 'PUT',
@@ -44,8 +50,11 @@ export class SyncClient {
       body: data,
       throw: false,
     });
-    if (resp.status >= 400) throw new Error(`putFile failed: ${resp.status}`);
-    return { conflict: getHeader(resp.headers, 'x-conflict') === 'true' };
+    if (resp.status >= 400) throw new HttpError(`putFile failed: ${resp.status}`, resp.status);
+    return {
+      conflict: getHeader(resp.headers, 'x-conflict') === 'true',
+      currentHash: getHeader(resp.headers, 'x-current-hash'),
+    };
   }
 
   async deleteFile(path: string, baseHash: string): Promise<void> {
@@ -55,7 +64,9 @@ export class SyncClient {
       headers: this.headers({ 'X-Base-Hash': baseHash }),
       throw: false,
     });
-    if (resp.status >= 400 && resp.status !== 404) throw new Error(`deleteFile failed: ${resp.status}`);
+    if (resp.status >= 400 && resp.status !== 404) {
+      throw new HttpError(`deleteFile failed: ${resp.status}`, resp.status);
+    }
   }
 }
 

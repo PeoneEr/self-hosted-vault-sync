@@ -1,7 +1,7 @@
 import type { SyncClient, Change } from './client';
 import type { SyncState } from './state';
 import { sha256hex, runPool } from './util';
-import { errorMessage } from './errors';
+import { errorMessage, isNotFoundError } from './errors';
 import type { SyncLog } from './synclog';
 
 function isSafeSyncPath(path: string, configDir: string): boolean {
@@ -66,6 +66,33 @@ export interface PullResult {
   failed: number;
 }
 
+export interface ConflictInfo {
+  path: string;
+  serverHash?: string;
+  serverDeleted?: boolean;
+}
+
+export type PushResult = 'pushed' | 'skipped' | 'conflict';
+
+/**
+ * Derives a sibling path for keeping the local version during conflict
+ * resolution. Intentionally avoids `.conflict.<timestamp>.md` because that
+ * pattern is ignored by `isSafeSyncPath`.
+ */
+export function localCopyPath(path: string, now: Date = new Date()): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ` +
+    `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+  const slash = path.lastIndexOf('/');
+  const dir = slash >= 0 ? path.slice(0, slash + 1) : '';
+  const name = slash >= 0 ? path.slice(slash + 1) : path;
+  const dot = name.lastIndexOf('.');
+  if (dot > 0) {
+    return `${dir}${name.slice(0, dot)} (local copy ${stamp})${name.slice(dot)}`;
+  }
+  return `${dir}${name} (local copy ${stamp})`;
+}
+
 // Keeps the last entry for each path, in order of those last entries.
 function latestPerPath(changes: Change[]): Change[] {
   const last = new Map<string, number>();
@@ -96,6 +123,19 @@ export class SyncEngine {
   // event, the app coming back to the foreground — is never lost.
   private pulling: Promise<PullResult> | null = null;
   private pullAgain = false;
+  private conflicts = new Map<string, ConflictInfo>();
+
+  getConflicts(): ConflictInfo[] {
+    return Array.from(this.conflicts.values());
+  }
+
+  hasConflict(path: string): boolean {
+    return this.conflicts.has(path);
+  }
+
+  async readServerFile(path: string): Promise<ArrayBuffer> {
+    return this.client.getFile(path);
+  }
 
   pull(): Promise<PullResult> {
     if (this.pulling) {
@@ -193,19 +233,32 @@ export class SyncEngine {
 
     try {
       if (change.action === 'deleted') {
-        // Forget the hash BEFORE touching the disk: deleting the file makes
-        // Obsidian fire a 'delete' event, whose handler calls pushDelete.
-        // With the path already untracked that is a no-op instead of an echo
-        // DELETE sent back to the server we just heard the deletion from.
-        await this.state.removeFileHash(change.path);
-        await this.vault.deleteFile(change.path).catch(() => {});
-        await this.vault.pruneEmptyParents(change.path).catch(() => {});
+        if (this.conflicts.has(change.path)) {
+          // Local copy has unsynced edits in conflict — preserve it and mark
+          // serverDeleted so the user can choose to re-upload or delete.
+          await this.state.removeFileHash(change.path);
+          this.conflicts.set(change.path, { path: change.path, serverHash: '', serverDeleted: true });
+          return 'skipped';
+        }
+        await this.applyServerDelete(change.path);
         return 'downloaded';
       }
 
       // Already have exactly this version (e.g. the entry is our own push
       // coming back): nothing to download.
-      if (this.state.files[change.path] === change.hash) return 'skipped';
+      if (this.state.files[change.path] === change.hash) {
+        if (this.conflicts.has(change.path)) {
+          try {
+            const localData = await this.vault.readFile(change.path);
+            if (await sha256hex(localData) === change.hash) {
+              this.conflicts.delete(change.path);
+            }
+          } catch {
+            // Keep conflict flagged if local read fails
+          }
+        }
+        return 'skipped';
+      }
 
       const data = await this.client.getFile(change.path);
 
@@ -218,6 +271,16 @@ export class SyncEngine {
           const localData = await this.vault.readFile(change.path);
           const localHash = await sha256hex(localData);
           if (localHash !== currentHash) {
+            if (localHash === change.hash) {
+              this.conflicts.delete(change.path);
+              await this.state.setFileHash(change.path, change.hash);
+              return 'skipped';
+            }
+            if (this.conflicts.has(change.path)) {
+              // Keep the conflict active and update the latest known server hash.
+              this.conflicts.set(change.path, { path: change.path, serverHash: change.hash });
+              return 'skipped';
+            }
             // File changed locally while the server version was downloading.
             // Don't overwrite user's work, but DO advance our stored base hash to
             // the server's version. Without this, every future push sends the old
@@ -232,6 +295,7 @@ export class SyncEngine {
       }
 
       await this.vault.writeFile(change.path, data);
+      this.conflicts.delete(change.path);
       await this.state.setFileHash(change.path, change.hash);
       return 'downloaded';
     } catch (e) {
@@ -241,7 +305,7 @@ export class SyncEngine {
     }
   }
 
-  async push(path: string): Promise<void> {
+  async push(path: string): Promise<PushResult> {
     const data = await this.vault.readFile(path);
     const hash = await sha256hex(data);
 
@@ -250,24 +314,187 @@ export class SyncEngine {
     // 'modify' event), not a real user edit. Pushing it would create a server
     // changelog entry → SSE → pull → write → 'modify' → push … an endless loop
     // that re-uploads every file on a cycle. Nothing changed; do nothing.
-    if (this.state.files[path] === hash) return;
+    if (this.state.files[path] === hash) {
+      this.conflicts.delete(path);
+      return 'skipped';
+    }
+
+    // While a path has an unresolved conflict, suppress further blind PUTs so
+    // editing the note does not generate an unbounded stream of .conflict.*
+    // copies on the server.
+    const existing = this.conflicts.get(path);
+    if (existing) {
+      if (existing.serverHash && existing.serverHash === hash) {
+        this.conflicts.delete(path);
+        await this.state.setFileHash(path, hash);
+        return 'skipped';
+      }
+      return 'conflict';
+    }
 
     const baseHash = this.state.files[path] ?? '';
     const result = await this.client.putFile(path, data, baseHash);
     if (result.conflict) {
+      await this.recordConflict(path, result.currentHash);
       this.onConflict(path);
-    } else {
-      await this.state.setFileHash(path, hash);
+      return 'conflict';
     }
+    await this.recordSyncedHash(path, result.currentHash ?? hash);
+    return 'pushed';
+  }
+
+  private async recordConflict(path: string, serverHash?: string): Promise<void> {
+    this.conflicts.set(path, { path, serverHash });
+    this.log?.add('conflict', `conflict on "${path}"`);
+    await this.log?.save();
+  }
+
+  private async recordSyncedHash(path: string, hash: string): Promise<void> {
+    this.conflicts.delete(path);
+    await this.state.setFileHash(path, hash);
+  }
+
+  private async applyServerDelete(path: string, logMsg?: string): Promise<void> {
+    // Forget the hash BEFORE touching the disk so Obsidian's 'delete' event
+    // triggers pushDelete as a no-op instead of echoing DELETE back to server.
+    this.conflicts.delete(path);
+    await this.state.removeFileHash(path);
+    await this.vault.deleteFile(path).catch(() => {});
+    await this.vault.pruneEmptyParents(path).catch(() => {});
+    if (logMsg) {
+      this.log?.add('info', logMsg);
+      await this.log?.save();
+    }
+  }
+
+  /**
+   * Resolves a conflict by uploading the local version against the server's
+   * current hash (or fetching the server file to compute its hash when the
+   * server omitted `X-Current-Hash`).
+   */
+  async resolveKeepLocal(path: string): Promise<'resolved' | 'conflict'> {
+    const conflict = this.conflicts.get(path);
+    let baseHash = conflict?.serverHash;
+    if (conflict?.serverDeleted) {
+      baseHash = '';
+    } else if (!baseHash) {
+      try {
+        const serverData = await this.client.getFile(path);
+        baseHash = await sha256hex(serverData);
+      } catch (e) {
+        if (!isNotFoundError(e)) throw e;
+        baseHash = '';
+      }
+    }
+
+    const data = await this.vault.readFile(path);
+    const localHash = await sha256hex(data);
+    if (baseHash && localHash === baseHash) {
+      await this.recordSyncedHash(path, localHash);
+      return 'resolved';
+    }
+
+    const result = await this.client.putFile(path, data, baseHash ?? '');
+    if (result.conflict) {
+      await this.recordConflict(path, result.currentHash);
+      return 'conflict';
+    }
+
+    await this.recordSyncedHash(path, result.currentHash ?? localHash);
+    this.log?.add('info', `resolved conflict (kept local): "${path}"`);
+    await this.log?.save();
+    return 'resolved';
+  }
+
+  /**
+   * Resolves a conflict by applying the server state: overwrites the local
+   * file with the server version, or deletes it locally when the server deleted it.
+   */
+  async resolveKeepServer(path: string): Promise<void> {
+    if (this.conflicts.get(path)?.serverDeleted) {
+      await this.applyServerDelete(path, `resolved conflict (deleted per server): "${path}"`);
+      return;
+    }
+
+    let data: ArrayBuffer;
+    try {
+      data = await this.client.getFile(path);
+    } catch (e) {
+      if (isNotFoundError(e)) {
+        await this.applyServerDelete(path, `resolved conflict (deleted per server): "${path}"`);
+        return;
+      }
+      throw e;
+    }
+
+    const serverHash = await sha256hex(data);
+    await this.vault.writeFile(path, data);
+    await this.recordSyncedHash(path, serverHash);
+    this.log?.add('info', `resolved conflict (used server): "${path}"`);
+    await this.log?.save();
+  }
+
+  private async resolveServerDeletedByKeepLocal(path: string): Promise<string> {
+    const res = await this.resolveKeepLocal(path);
+    if (res === 'conflict') {
+      throw new Error(`File "${path}" changed on the server — review the updated diff and try again`);
+    }
+    return path;
+  }
+
+  /**
+   * Resolves a conflict without discarding either side: fetches the server
+   * version first (failing fast before creating any copy), uploads and writes
+   * the local content under a separate note path, then writes the server
+   * version to the canonical path.
+   */
+  async resolveKeepBoth(path: string, now: Date = new Date()): Promise<string> {
+    if (this.conflicts.get(path)?.serverDeleted) {
+      return this.resolveServerDeletedByKeepLocal(path);
+    }
+
+    let serverData: ArrayBuffer;
+    try {
+      serverData = await this.client.getFile(path);
+    } catch (e) {
+      if (isNotFoundError(e)) {
+        return this.resolveServerDeletedByKeepLocal(path);
+      }
+      throw e;
+    }
+
+    const localData = await this.vault.readFile(path);
+    const [localHash, serverHash] = await Promise.all([sha256hex(localData), sha256hex(serverData)]);
+    const copyPath = localCopyPath(path, now);
+
+    // Upload the copy and record its hash BEFORE writing to the vault so
+    // Obsidian's create/modify listener sees matching state and never races
+    // with a second PUT.
+    const copyRes = await this.client.putFile(copyPath, localData, '');
+    if (copyRes.conflict) {
+      throw new Error(`Conflict while saving local copy "${copyPath}"`);
+    }
+    await this.state.setFileHash(copyPath, copyRes.currentHash ?? localHash);
+    await this.vault.writeFile(copyPath, localData);
+
+    await this.vault.writeFile(path, serverData);
+    await this.recordSyncedHash(path, serverHash);
+    this.log?.add('info', `resolved conflict (kept both): "${path}" -> "${copyPath}"`);
+    await this.log?.save();
+    return copyPath;
   }
 
   async pushDelete(path: string): Promise<void> {
     // Not tracked = the server was never told about this file, or we just
     // applied its deletion ourselves (see pull). Either way there is nothing
     // to send; sending would only produce a pointless 404/409.
-    if (!(path in this.state.files)) return;
+    if (!(path in this.state.files)) {
+      this.conflicts.delete(path);
+      return;
+    }
     const baseHash = this.state.files[path];
     await this.client.deleteFile(path, baseHash);
+    this.conflicts.delete(path);
     await this.state.removeFileHash(path);
   }
 
@@ -339,7 +566,7 @@ export class SyncEngine {
       try {
         const data = await this.client.getFile(path);
         await this.vault.writeFile(path, data);
-        await this.state.setFileHash(path, hash);
+        await this.recordSyncedHash(path, hash);
       } catch (e) {
         console.error(`[vault-sync] initial sync: failed to download ${path}:`, e);
       }
@@ -360,13 +587,14 @@ export class SyncEngine {
           const mtime = await this.vault.mtime(path);
           if (mtime !== null && Math.floor(mtime / 1000) <= deletedTs) {
             skippedDeleted.push(path);
+            this.conflicts.delete(path);
             continue;
           }
         }
         const data = await this.vault.readFile(path);
         await this.client.putFile(path, data, '');
         const hash = await sha256hex(data);
-        await this.state.setFileHash(path, hash);
+        await this.recordSyncedHash(path, hash);
       } catch (e) {
         console.error(`[vault-sync] initial sync: failed to upload ${path}:`, e);
       }

@@ -40,6 +40,20 @@ export class SyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
+    const conflicts = this.plugin.getConflicts();
+    if (conflicts.length > 0) {
+      new Setting(containerEl).setName('Unresolved conflicts').setHeading();
+      for (const c of conflicts) {
+        new Setting(containerEl)
+          .setName(c.path)
+          .setDesc('Changed on both this device and the server.')
+          .addButton(b => b
+            .setButtonText('Resolve')
+            .setCta()
+            .onClick(() => this.plugin.openConflictModal(c.path, () => this.display())));
+      }
+    }
+
     new Setting(containerEl)
       .setName('Run setup wizard')
       .setDesc('Re-open the guided setup — e.g. to connect this device to a different vault.')

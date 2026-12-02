@@ -1,4 +1,5 @@
 import { SyncClient, Change } from '../client';
+import { HttpError } from '../errors';
 import { requestUrl } from 'obsidian';
 
 function mockRequestUrl(responses: Array<{ status: number; body?: any; headers?: Record<string, string> }>) {
@@ -35,19 +36,35 @@ test('getFile returns ArrayBuffer', async () => {
   expect(new TextDecoder().decode(buf)).toBe('file content');
 });
 
+test('getFile throws HttpError with status on 404', async () => {
+  mockRequestUrl([{ status: 404 }]);
+  await expect(client.getFile('notes/missing.md')).rejects.toMatchObject({
+    name: 'HttpError',
+    status: 404,
+  });
+  mockRequestUrl([{ status: 404 }]);
+  await expect(client.getFile('notes/missing.md')).rejects.toBeInstanceOf(HttpError);
+});
+
 test('putFile sends correct headers', async () => {
-  mockRequestUrl([{ status: 200, headers: { 'x-conflict': 'false' } }]);
+  mockRequestUrl([{ status: 200, headers: { 'x-conflict': 'false', 'x-current-hash': 'new-hash' } }]);
   const result = await client.putFile('notes/foo.md', new TextEncoder().encode('hello').buffer as ArrayBuffer, 'base-hash');
-  expect(result.conflict).toBe(false);
+  expect(result).toEqual({ conflict: false, currentHash: 'new-hash' });
   const params = (requestUrl as jest.Mock).mock.calls[0][0];
   expect(params.headers['X-Base-Hash']).toBe('base-hash');
   expect(params.method).toBe('PUT');
 });
 
-test('putFile detects conflict', async () => {
+test('putFile detects conflict and parses X-Current-Hash case-insensitively', async () => {
+  mockRequestUrl([{ status: 200, headers: { 'X-Conflict': 'true', 'X-Current-Hash': 'srv-hash' } }]);
+  const result = await client.putFile('notes/foo.md', new TextEncoder().encode('v2').buffer as ArrayBuffer, 'stale');
+  expect(result).toEqual({ conflict: true, currentHash: 'srv-hash' });
+});
+
+test('putFile leaves currentHash undefined when header is omitted', async () => {
   mockRequestUrl([{ status: 200, headers: { 'x-conflict': 'true' } }]);
   const result = await client.putFile('notes/foo.md', new TextEncoder().encode('v2').buffer as ArrayBuffer, 'stale');
-  expect(result.conflict).toBe(true);
+  expect(result).toEqual({ conflict: true, currentHash: undefined });
 });
 
 test('deleteFile sends base hash', async () => {

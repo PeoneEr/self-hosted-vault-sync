@@ -1,17 +1,7 @@
 import { requestUrl } from 'obsidian';
+import { HttpError } from './errors';
 
-/**
- * Thrown by PairingClient when the server responds with a non-2xx status.
- * Carries the status code (not just baked into the message string) so
- * callers can distinguish "unreachable"/"bad token"/"server error" without
- * parsing message text — see OnboardingModal's connection-check flow.
- */
-export class HttpError extends Error {
-  constructor(message: string, public status: number) {
-    super(message);
-    this.name = 'HttpError';
-  }
-}
+export { HttpError };
 
 export interface PairedDevice {
   id: string;

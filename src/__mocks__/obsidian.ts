@@ -5,7 +5,16 @@ export class Plugin {
   async saveData(_data: any): Promise<void> {}
   addStatusBarItem(): HTMLElement { return document.createElement('div'); }
   registerEvent(_event: any): void {}
+  registerDomEvent(_el: any, _type: string, _cb: any): void {}
   addSettingTab(_tab: any): void {}
+  addCommand(_cmd: any): void {}
+}
+
+export class Modal {
+  contentEl: HTMLElement = document.createElement('div');
+  constructor(public app: any) {}
+  open(): void {}
+  close(): void {}
 }
 
 export class PluginSettingTab {
